@@ -8,6 +8,36 @@ from unittest.mock import patch, MagicMock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import release_helper
 
+_REAL_RUN = subprocess.run
+_REAL_GUARD = release_helper.worktree_guard
+_PROJECT_PATHS = {os.path.realpath(p["path"]) for p in release_helper.PROJECTS.values()}
+
+
+class _NoGuard:
+    def __init__(self, *_):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _no_real_project_repos(monkeypatch):
+    """Żaden test nie może odpalić gita w prawdziwym repo projektu (fetch, stash, checkout).
+
+    Test, który sam mockuje subprocess.run, nadpisuje tę siatkę na czas swojego `with patch`.
+    Stash i powrót testujemy osobno na repo w tmp_path, przez _REAL_GUARD.
+    """
+    def run(cmd, *args, cwd=None, **kwargs):
+        if cwd is not None and os.path.realpath(str(cwd)) in _PROJECT_PATHS:
+            raise AssertionError(f"test uruchomił {cmd} w prawdziwym repo {cwd}")
+        return _REAL_RUN(cmd, *args, cwd=cwd, **kwargs)
+    monkeypatch.setattr(release_helper.subprocess, "run", run)
+    monkeypatch.setattr(release_helper, "worktree_guard", _NoGuard)
+
 
 def test_parse_args_valid():
     args = release_helper.parse_args(["--project", "jaguarapp-front", "--flow", "sit-to-test"])
@@ -102,11 +132,10 @@ def test_make_branch_name_test_to_master():
 def test_create_release_branch_calls_git_commands():
     with patch("release_helper.subprocess.run") as mock_run:
         release_helper.create_release_branch("/fake/path", "sit", "release/sit-test-23042026")
-    assert mock_run.call_count == 3
-    calls = mock_run.call_args_list
-    assert calls[0][0][0] == ["git", "checkout", "sit"]
-    assert calls[1][0][0] == ["git", "pull", "origin", "sit"]
-    assert calls[2][0][0] == ["git", "checkout", "-b", "release/sit-test-23042026"]
+    mock_run.assert_called_once_with(
+        ["git", "checkout", "--no-track", "-b", "release/sit-test-23042026", "origin/sit"],
+        cwd="/fake/path", check=True, capture_output=True,
+    )
 
 
 def test_push_branch_calls_git_push():
@@ -232,9 +261,11 @@ def test_run_clg_returns_version_and_content():
 
 
 def test_commit_release_runs_git_commands():
-    with patch("release_helper.subprocess.run") as mock_run:
+    with patch("release_helper._changed_paths", return_value=["RelNotes/2.9.8.md", "package.json"]), \
+         patch("release_helper.subprocess.run") as mock_run:
         release_helper.commit_release("/fake/path", "2.9.8")
-    mock_run.assert_any_call(["git", "add", "-A"], cwd="/fake/path", check=True, capture_output=True)
+    mock_run.assert_any_call(["git", "add", "-A", "--", "RelNotes/2.9.8.md", "package.json"],
+                             cwd="/fake/path", check=True, capture_output=True)
     mock_run.assert_any_call(
         ["git", "commit", "-m", "chore: release notes 2.9.8"],
         cwd="/fake/path",
@@ -279,7 +310,8 @@ def test_create_gitlab_mr_raises_on_api_error():
 
 
 def test_run_sit_to_test_full_flow():
-    with patch("release_helper.has_branch_diff", return_value=True), \
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=True), \
          patch("release_helper.branch_exists_on_remote", return_value=False), \
          patch("release_helper.get_new_feature_note_files", return_value=["SAN-100.md"]), \
          patch("release_helper.create_release_branch"), \
@@ -299,13 +331,15 @@ def test_run_sit_to_test_full_flow():
 
 
 def test_run_sit_to_test_aborts_on_no_diff():
-    with patch("release_helper.has_branch_diff", return_value=False):
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=False):
         with pytest.raises(SystemExit):
             release_helper.run_sit_to_test("jaguarapp-front")
 
 
 def test_run_sit_to_test_uses_iterator_on_existing_branch():
-    with patch("release_helper.has_branch_diff", return_value=True), \
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=True), \
          patch("release_helper.find_available_branch_name", return_value="release/sit-test-23042026-2") as mock_find, \
          patch("release_helper.get_new_feature_note_files", return_value=["SAN-100.md"]), \
          patch("release_helper.create_release_branch"), \
@@ -319,7 +353,8 @@ def test_run_sit_to_test_uses_iterator_on_existing_branch():
 
 
 def test_run_sit_to_test_aborts_on_no_new_feature_notes():
-    with patch("release_helper.has_branch_diff", return_value=True), \
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=True), \
          patch("release_helper.branch_exists_on_remote", return_value=False), \
          patch("release_helper.get_new_feature_note_files", return_value=[]):
         with pytest.raises(SystemExit):
@@ -346,7 +381,8 @@ def test_has_content_diff_false():
 
 
 def test_run_test_to_master_full_flow():
-    with patch("release_helper.has_branch_diff", return_value=True), \
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=True), \
          patch("release_helper.has_content_diff", return_value=True), \
          patch("release_helper.branch_exists_on_remote", return_value=False), \
          patch("release_helper.create_release_branch"), \
@@ -365,20 +401,23 @@ def test_run_test_to_master_full_flow():
 
 
 def test_run_test_to_master_aborts_on_no_diff():
-    with patch("release_helper.has_branch_diff", return_value=False):
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=False):
         with pytest.raises(SystemExit):
             release_helper.run_test_to_master("jaguarapp-front")
 
 
 def test_run_test_to_master_aborts_on_no_content_diff():
-    with patch("release_helper.has_branch_diff", return_value=True), \
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=True), \
          patch("release_helper.has_content_diff", return_value=False):
         with pytest.raises(SystemExit):
             release_helper.run_test_to_master("jaguarapp-front")
 
 
 def test_run_test_to_master_uses_iterator_on_existing_branch():
-    with patch("release_helper.has_branch_diff", return_value=True), \
+    with patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=True), \
          patch("release_helper.has_content_diff", return_value=True), \
          patch("release_helper.find_available_branch_name", return_value="release/test-master-23042026-2") as mock_find, \
          patch("release_helper.create_release_branch"), \
@@ -957,3 +996,227 @@ def test_wait_for_release_times_out():
         status, rel, _ = release_helper.wait_for_release("sandis/claims-front", "v0.9.1", SHA, timeout=20, interval=10,
                                                          sleep=lambda s: None)
     assert rel is None and "po 0 min" in status
+
+
+# ── Drzewo robocze: gałąź z origin, stash, commit tylko plików z CLG ───────────
+
+def _g(cwd, *args):
+    return _REAL_RUN(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def clone(tmp_path):
+    """Klon z origin (bare) z gałęziami master i sit, w nim FeatureNotes, RelNotes i package.json."""
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    _g(tmp_path, "init", "-q", "--bare", str(origin))
+    _g(tmp_path, "clone", "-q", str(origin), str(work))
+    _g(work, "config", "user.name", "t")
+    _g(work, "config", "user.email", "t@t")
+    _g(work, "checkout", "-q", "-b", "master")
+    (work / "FeatureNotes").mkdir()
+    (work / "FeatureNotes" / "SAN-1.md").write_text("### [Dodano]\n\n- SAN-1: x\n")
+    (work / "RelNotes").mkdir()
+    (work / "RelNotes" / "1.0.0.md").write_text("# 1.0.0\n")
+    (work / "package.json").write_text('{"version": "1.0.0"}\n')
+    (work / "app.ts").write_text("a\n")
+    _g(work, "add", ".")
+    _g(work, "commit", "-qm", "init")
+    _g(work, "push", "-q", "origin", "master")
+    _g(work, "checkout", "-q", "-b", "sit")
+    _g(work, "push", "-q", "origin", "sit")
+    _g(work, "checkout", "-q", "master")
+    return work
+
+
+def test_create_release_branch_starts_from_origin_not_local_unpushed_commits(clone):
+    _g(clone, "checkout", "-q", "sit")
+    (clone / "app.ts").write_text("lokalna zmiana\n")
+    _g(clone, "commit", "-qam", "niewypchnięty commit")
+    _g(clone, "checkout", "-q", "master")
+
+    _REAL_RUN(["git", "fetch", "-q", "origin"], cwd=clone, check=True)
+    release_helper.create_release_branch(str(clone), "sit", "release/sit-test-1")
+
+    assert _g(clone, "rev-parse", "HEAD") == _g(clone, "rev-parse", "origin/sit")
+    assert _g(clone, "rev-parse", "HEAD") != _g(clone, "rev-parse", "sit")
+    upstream = _REAL_RUN(["git", "rev-parse", "--abbrev-ref", "@{u}"], cwd=clone, capture_output=True)
+    assert upstream.returncode != 0   # bez śledzenia origin/sit, push -u ustawi origin/release/...
+
+
+def test_stash_worktree_clean_repo_returns_none(clone):
+    assert release_helper.stash_worktree(str(clone), "sit-to-test") is None
+    assert _g(clone, "stash", "list") == ""
+
+
+def test_guard_stashes_tracked_and_untracked_and_restores_them(clone):
+    (clone / "app.ts").write_text("moja praca\n")
+    (clone / "FeatureNotes" / "SAN-999.md").write_text("### [Dodano]\n\n- SAN-999: lokalna\n")
+
+    with _REAL_GUARD(str(clone), "test-to-master"):
+        assert release_helper._changed_paths(str(clone)) == []
+        _g(clone, "checkout", "-q", "-b", "release/x", "origin/sit")
+
+    assert _g(clone, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+    assert (clone / "app.ts").read_text() == "moja praca\n"
+    assert (clone / "FeatureNotes" / "SAN-999.md").exists()
+    assert _g(clone, "stash", "list") == ""
+
+
+def test_guard_restores_after_exception_and_sys_exit(clone):
+    (clone / "app.ts").write_text("moja praca\n")
+    with pytest.raises(SystemExit):
+        with _REAL_GUARD(str(clone), "sit-to-test"):
+            _g(clone, "checkout", "-q", "-b", "release/y", "origin/sit")
+            sys.exit(1)
+    assert _g(clone, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+    assert (clone / "app.ts").read_text() == "moja praca\n"
+
+
+def test_guard_returns_to_detached_head(clone):
+    sha = _g(clone, "rev-parse", "HEAD")
+    _g(clone, "checkout", "-q", "--detach")
+    with _REAL_GUARD(str(clone), "sit-to-test"):
+        _g(clone, "checkout", "-q", "-b", "release/z", "origin/sit")
+    assert _g(clone, "rev-parse", "HEAD") == sha
+    assert _REAL_RUN(["git", "symbolic-ref", "-q", "HEAD"], cwd=clone).returncode != 0
+
+
+def test_restore_pops_own_stash_and_keeps_older_user_stash(clone):
+    (clone / "app.ts").write_text("stary stash\n")
+    _g(clone, "stash", "push", "-m", "moj stary stash")
+    (clone / "package.json").write_text('{"version": "9.9.9"}\n')
+
+    message = release_helper.stash_worktree(str(clone), "sit-to-test")
+    warnings = release_helper.restore_worktree(str(clone), "master", message)
+
+    assert warnings == []
+    assert (clone / "package.json").read_text() == '{"version": "9.9.9"}\n'
+    stashe = _g(clone, "stash", "list")
+    assert "moj stary stash" in stashe and "release-helper" not in stashe
+
+
+def test_restore_with_leftovers_does_not_checkout_nor_pop(clone):
+    (clone / "app.ts").write_text("moja praca\n")
+    message = release_helper.stash_worktree(str(clone), "test-to-master")
+    _g(clone, "checkout", "-q", "-b", "release/w", "origin/sit")
+    (clone / "RelNotes" / "1.1.0.md").write_text("# 1.1.0\n")   # CLG przerwany przed commitem
+
+    warnings = release_helper.restore_worktree(str(clone), "master", message)
+
+    assert _g(clone, "rev-parse", "--abbrev-ref", "HEAD") == "release/w"
+    assert any("niezacommitowanymi" in w for w in warnings)
+    assert any(message in w for w in warnings)
+    assert message in _g(clone, "stash", "list")
+
+
+def test_commit_release_commits_only_clg_changes(clone):
+    (clone / "FeatureNotes" / "SAN-1.md").unlink()
+    (clone / "RelNotes" / "1.1.0.md").write_text("# 1.1.0\n")
+    (clone / "package.json").write_text('{"version": "1.1.0"}\n')
+
+    release_helper.commit_release(str(clone), "1.1.0")
+
+    files = set(_g(clone, "show", "--name-only", "--format=", "HEAD").splitlines())
+    assert files == {"FeatureNotes/SAN-1.md", "RelNotes/1.1.0.md", "package.json"}
+    assert release_helper._changed_paths(str(clone)) == []
+
+
+def test_commit_release_aborts_on_change_outside_release_paths(clone):
+    head = _g(clone, "rev-parse", "HEAD")
+    (clone / "RelNotes" / "1.1.0.md").write_text("# 1.1.0\n")
+    (clone / "app.ts").write_text("wyciek\n")
+    (clone / "notatki.txt").write_text("prywatne\n")
+
+    with pytest.raises(RuntimeError, match="app.ts, notatki.txt"):
+        release_helper.commit_release(str(clone), "1.1.0")
+    assert _g(clone, "rev-parse", "HEAD") == head
+    assert _g(clone, "diff", "--cached", "--name-only") == ""
+
+
+def test_commit_release_aborts_when_clg_changed_nothing(clone):
+    with pytest.raises(RuntimeError, match="nic nie zmienił"):
+        release_helper.commit_release(str(clone), "1.1.0")
+
+
+@pytest.mark.parametrize("path,ok", [
+    ("RelNotes/1.1.0.md", True), ("FeatureNotes/SAN-1.md", True), ("package.json", True),
+    ("package-lock.json", False), ("RelNotesX/a.md", False), ("src/package.json", False),
+])
+def test_is_release_path(path, ok):
+    assert release_helper._is_release_path(path) is ok
+
+
+def test_clg_flow_branches_commits_and_pushes_inside_guard():
+    events = []
+
+    class Guard:
+        def __init__(self, path, flow):
+            events.append(("guard", flow))
+
+        def __enter__(self):
+            events.append("enter")
+
+        def __exit__(self, *_):
+            events.append("exit")
+            return False
+
+    with patch("release_helper.worktree_guard", Guard), \
+         patch("release_helper.subprocess.run"), \
+         patch("release_helper.has_branch_diff", return_value=True), \
+         patch("release_helper.has_content_diff", return_value=True), \
+         patch("release_helper.branch_exists_on_remote", return_value=False), \
+         patch("release_helper.create_release_branch", side_effect=lambda *a: events.append("branch")), \
+         patch("release_helper.run_clg", side_effect=lambda *a: events.append("clg") or ("0.2.0", "c")), \
+         patch("release_helper.commit_release", side_effect=lambda *a: events.append("commit")), \
+         patch("release_helper.push_branch", side_effect=lambda *a: events.append("push")), \
+         patch("release_helper.create_gitlab_mr", side_effect=lambda **k: events.append("mr") or "u"):
+        release_helper.run_test_to_master("claims-front")
+
+    assert events[:7] == [("guard", "test-to-master"), "enter", "branch", "clg", "commit", "push", "exit"]
+    assert set(events[7:]) == {"mr"}
+
+
+FAKE_CLG = '''import glob, json, os
+for f in glob.glob("FeatureNotes/SAN-*.md"):
+    os.remove(f)
+open("RelNotes/1.1.0.md", "w").write("# 1.1.0\\n")
+json.dump({"version": "1.1.0"}, open("package.json", "w"))
+'''
+
+
+def test_clg_flow_end_to_end_keeps_local_work_out_of_release(clone, monkeypatch):
+    """Kolega: do wydania weszły lokalne zmiany. Brudne drzewo, nieśledzona notatka i niewypchnięty commit
+    na lokalnym `test` nie mogą trafić na branch release, a po releasie wszystko wraca na miejsce."""
+    (clone / "CLG-fe.py").write_text(FAKE_CLG)
+    _g(clone, "add", "CLG-fe.py")
+    _g(clone, "commit", "-qm", "clg")
+    _g(clone, "push", "-q", "origin", "master")
+    _g(clone, "checkout", "-q", "-b", "test")
+    (clone / "nowe.ts").write_text("z test\n")
+    _g(clone, "add", "nowe.ts")
+    _g(clone, "commit", "-qm", "zmiana na test")
+    _g(clone, "push", "-q", "origin", "test")
+    (clone / "app.ts").write_text("niewypchnięte\n")
+    _g(clone, "commit", "-qam", "lokalny commit na test")
+    _g(clone, "checkout", "-q", "-b", "SAN-1-moja-praca", "master")
+    (clone / "app.ts").write_text("praca w toku\n")
+    (clone / "FeatureNotes" / "SAN-999.md").write_text("### [Dodano]\n\n- SAN-999: lokalna\n")
+
+    monkeypatch.setattr(release_helper, "worktree_guard", _REAL_GUARD)
+    monkeypatch.setitem(release_helper.PROJECTS, "e2e", {"path": str(clone), "namespace": "x/e2e"})
+    with patch("release_helper.create_gitlab_mr", return_value="https://mr"), \
+         patch("release_helper.make_branch_name", return_value="release/test-master-e2e"):
+        release_helper.run_test_to_master("e2e")
+
+    _g(clone, "fetch", "-q", "origin")
+    release = "origin/release/test-master-e2e"
+    assert _g(clone, "rev-parse", f"{release}~1") == _g(clone, "rev-parse", "origin/test")
+    assert set(_g(clone, "show", "--name-only", "--format=", release).splitlines()) == {
+        "FeatureNotes/SAN-1.md", "RelNotes/1.1.0.md", "package.json"}
+    assert _g(clone, "show", f"{release}:app.ts") == "a"
+    assert "SAN-999" not in _g(clone, "show", f"{release}:RelNotes/1.1.0.md")
+
+    assert _g(clone, "rev-parse", "--abbrev-ref", "HEAD") == "SAN-1-moja-praca"
+    assert (clone / "app.ts").read_text() == "praca w toku\n"
+    assert (clone / "FeatureNotes" / "SAN-999.md").exists()
+    assert _g(clone, "stash", "list") == ""

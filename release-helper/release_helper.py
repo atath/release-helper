@@ -236,12 +236,118 @@ def branch_exists_on_remote(project_path, branch_name):
 
 
 def create_release_branch(project_path, source_branch, branch_name):
-    subprocess.run(["git", "checkout", source_branch], cwd=project_path,
-                   check=True, capture_output=True)
-    subprocess.run(["git", "pull", "origin", source_branch], cwd=project_path,
-                   check=True, capture_output=True)
-    subprocess.run(["git", "checkout", "-b", branch_name], cwd=project_path,
-                   check=True, capture_output=True)
+    """Branch release prosto z origin/{source} (wymaga wcześniejszego `git fetch origin`).
+
+    Bez checkoutu i pulla lokalnej gałęzi źródłowej: niewypchnięte commity z lokalnego
+    sit albo test nie trafią do wydania, a pull nie zrobi po drodze merge'a.
+    """
+    subprocess.run(
+        ["git", "checkout", "--no-track", "-b", branch_name, f"origin/{source_branch}"],
+        cwd=project_path, check=True, capture_output=True,
+    )
+
+
+# ── Drzewo robocze: stash przed releasem, powrót po nim ────────────────────────
+
+def _changed_paths(project_path):
+    """Ścieżki zmienione w drzewie roboczym, razem z nieśledzonymi (bez ignorowanych)."""
+    out = subprocess.run(
+        ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+        cwd=project_path, capture_output=True, text=True, check=True,
+    ).stdout
+    return [entry[3:] for entry in out.split("\0") if entry]
+
+
+def _current_ref(project_path):
+    """Nazwa bieżącej gałęzi albo SHA, gdy HEAD jest odłączony."""
+    branch = subprocess.run(["git", "symbolic-ref", "-q", "--short", "HEAD"],
+                            cwd=project_path, capture_output=True, text=True)
+    if branch.returncode == 0 and branch.stdout.strip():
+        return branch.stdout.strip()
+    return _git_out(project_path, "rev-parse", "HEAD")
+
+
+def _find_stash(project_path, message):
+    """Ref stasha (stash@{N}) z danym opisem albo None."""
+    out = subprocess.run(["git", "stash", "list", "--format=%gd%x00%gs"],
+                         cwd=project_path, capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        ref, _, subject = line.partition("\0")
+        if subject.endswith(message):
+            return ref
+    return None
+
+
+def stash_worktree(project_path, flow):
+    """Chowa lokalne zmiany razem z nieśledzonymi plikami. Zwraca opis stasha albo None, gdy repo było czyste.
+
+    Nieśledzone pliki też idą do stasha: CLG-fe.py czyta FeatureNotes z dysku, więc lokalna,
+    niezacommitowana notatka trafiłaby do RelNote.
+    """
+    changed = _changed_paths(project_path)
+    if not changed:
+        return None
+    message = f"release-helper {flow} {int(time.time())}"
+    subprocess.run(["git", "stash", "push", "--include-untracked", "-m", message],
+                   cwd=project_path, check=True, capture_output=True)
+    return message
+
+
+def restore_worktree(project_path, start_ref, stash_message):
+    """Powrót na gałąź sprzed releasu i przywrócenie stasha. Zwraca listę ostrzeżeń (pusta = wszystko wróciło).
+
+    Gdy release przerwał się z niezacommitowanymi zmianami (np. po CLG-fe.py), nic nie przełączamy
+    i nie zdejmujemy stasha: checkout przeniósłby te zmiany na gałąź użytkownika.
+    """
+    warnings = []
+    stash_hint = (f"Twoje zmiany czekają w stashu „{stash_message}”: git stash list, potem git stash pop"
+                  if stash_message else None)
+    current = _current_ref(project_path)
+    leftovers = _changed_paths(project_path)
+    if leftovers:
+        warnings.append(f"Repo zostało na {current} z niezacommitowanymi zmianami po przerwanym releasie "
+                        f"({len(leftovers)} plików). Sprawdź je, wyczyść i wróć na {start_ref}.")
+        if stash_hint:
+            warnings.append(stash_hint)
+        return warnings
+    if current != start_ref:
+        back = subprocess.run(["git", "checkout", start_ref], cwd=project_path, capture_output=True, text=True)
+        if back.returncode != 0:
+            warnings.append(f"Nie udało się wrócić na {start_ref}, repo zostało na {current}: {back.stderr.strip()}")
+            if stash_hint:
+                warnings.append(stash_hint)
+            return warnings
+    if stash_message:
+        ref = _find_stash(project_path, stash_message)
+        pop = (subprocess.run(["git", "stash", "pop", ref], cwd=project_path, capture_output=True, text=True)
+               if ref else None)
+        if pop is None or pop.returncode != 0:
+            warnings.append(f"git stash pop nie przeszedł (konflikt?). {stash_hint}")
+    return warnings
+
+
+class worktree_guard:
+    """Stash przed krokami, które robią checkout, i powrót po nich, także po błędzie i sys.exit."""
+
+    def __init__(self, project_path, flow):
+        self.path, self.flow = project_path, flow
+        self.start_ref = self.stash = None
+
+    def __enter__(self):
+        self.start_ref = _current_ref(self.path)
+        with _Step("Sprawdzanie lokalnych zmian") as step:
+            self.stash = stash_worktree(self.path, self.flow)
+            step.label = "Lokalne zmiany schowane w git stash" if self.stash else "Repo czyste"
+        return self
+
+    def __exit__(self, *_):
+        warnings = restore_worktree(self.path, self.start_ref, self.stash)
+        if warnings:
+            for w in warnings:
+                print(f"  {_Y}! {w}{_X}", file=sys.stderr)
+        elif self.stash:
+            print(f"  {_G}✓{_X} Wrócono na {self.start_ref}, lokalne zmiany przywrócone ze stasha")
+        return False
 
 
 def push_branch(project_path, branch_name):
@@ -399,8 +505,24 @@ def collect_static_changelog(project_path, source, target):
     return version, "\n".join(lines).strip()
 
 
+# Pliki, które CLG-fe.py wolno zmienić. Wszystko inne w commicie release'owym to wyciek lokalnych zmian.
+RELEASE_PATHS = ("RelNotes/", "FeatureNotes/", "package.json")
+
+
+def _is_release_path(path):
+    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in RELEASE_PATHS)
+
+
 def commit_release(project_path, version):
-    subprocess.run(["git", "add", "-A"], cwd=project_path,
+    """Commit tylko zmian z CLG-fe.py. Zmiana poza RELEASE_PATHS przerywa release przed commitem i pushem."""
+    changed = _changed_paths(project_path)
+    extra = [p for p in changed if not _is_release_path(p)]
+    if extra:
+        raise RuntimeError("W repo są zmiany spoza RelNotes, FeatureNotes i package.json, release przerwany "
+                           f"przed commitem: {', '.join(extra)}")
+    if not changed:
+        raise RuntimeError("CLG-fe.py nic nie zmienił, nie ma czego commitować")
+    subprocess.run(["git", "add", "-A", "--", *changed], cwd=project_path,
                    check=True, capture_output=True)
     subprocess.run(
         ["git", "commit", "-m", f"chore: release notes {version}"],
@@ -535,15 +657,16 @@ def run_featurenotes_flow(project_name, flow):
             sys.exit(1)
         step.label = f"{len(new_fn_files)} nowych FeatureNotes"
 
-    with _Step(f"Tworzenie brancha {branch_name}"):
-        create_release_branch(path, source, branch_name)
+    with worktree_guard(path, flow):
+        with _Step(f"Tworzenie brancha {branch_name}"):
+            create_release_branch(path, source, branch_name)
 
-    with _Step("Zbieranie FeatureNotes") as step:
-        description = collect_feature_notes(path, source, only_files=new_fn_files, target=target)
-        step.label = "FeatureNotes zebrane"
+        with _Step("Zbieranie FeatureNotes") as step:
+            description = collect_feature_notes(path, source, only_files=new_fn_files, target=target)
+            step.label = "FeatureNotes zebrane"
 
-    with _Step("Wysyłanie brancha do origin"):
-        push_branch(path, branch_name)
+        with _Step("Wysyłanie brancha do origin"):
+            push_branch(path, branch_name)
 
     today = datetime.date.today().strftime("%d.%m.%Y")
 
@@ -586,18 +709,19 @@ def run_clg_flow(project_name, flow):
         branch_name = find_available_branch_name(path, branch_name)
         step.label = f"Branch → {branch_name}"
 
-    with _Step(f"Tworzenie brancha {branch_name}"):
-        create_release_branch(path, source, branch_name)
+    with worktree_guard(path, flow):
+        with _Step(f"Tworzenie brancha {branch_name}"):
+            create_release_branch(path, source, branch_name)
 
-    with _Step("Uruchamianie CLG-fe.py") as step:
-        version, description = run_clg(path)
-        step.label = f"CLG-fe.py → v{version}"
+        with _Step("Uruchamianie CLG-fe.py") as step:
+            version, description = run_clg(path)
+            step.label = f"CLG-fe.py → v{version}"
 
-    with _Step("Commitowanie release notes"):
-        commit_release(path, version)
+        with _Step("Commitowanie release notes"):
+            commit_release(path, version)
 
-    with _Step("Wysyłanie brancha do origin"):
-        push_branch(path, branch_name)
+        with _Step("Wysyłanie brancha do origin"):
+            push_branch(path, branch_name)
 
     mr_url_target = _create_flow_mrs(
         project_name, namespace, branch_name, flow, f"v{version}", description

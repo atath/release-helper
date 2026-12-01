@@ -117,9 +117,10 @@ Ręcznie, bez usługi: `python panel.py` (otwiera przeglądarkę), `--port 9000 
 
 1. Sprawdza czy `sit` ma commity których nie ma `test` (jeśli nie — abort)
 2. Sprawdza czy w `sit` są nowe pliki `FeatureNotes/SAN-*.md` względem `test` (jeśli nie — abort)
-3. Tworzy branch `release/sit-test-DDMMYYYY` (lub `-2`, `-3` jeśli już istnieje)
-4. Agreguje nowe FeatureNotes wg kategorii jako opis MRa
-5. Pushuje branch i tworzy MR w GitLabie
+3. Chowa lokalne zmiany do `git stash` (zob. „Lokalne zmiany w repo”)
+4. Tworzy branch `release/sit-test-DDMMYYYY` (lub `-2`, `-3` jeśli już istnieje) z `origin/sit`
+5. Agreguje nowe FeatureNotes wg kategorii jako opis MRa
+6. Pushuje branch, wraca na gałąź sprzed releasu, przywraca stash i tworzy MR w GitLabie
 
 **Tytuł MRa:** `Release sit -> test DD.MM.YYYY`
 
@@ -129,13 +130,33 @@ więc branch release jest kopią `sit` — MR back-merge nie miałby czego wnie�
 ### test → master
 
 1. Sprawdza czy `test` ma commity których nie ma `master` (jeśli nie — abort)
-2. Tworzy branch `release/test-master-DDMMYYYY` (lub `-2`, `-3` jeśli już istnieje)
-3. Uruchamia `CLG-fe.py` — scala FeatureNotes w RelNote, bumps `package.json`
-4. Commituje wynik, pushuje branch i tworzy MR w GitLabie
+2. Chowa lokalne zmiany do `git stash` (zob. „Lokalne zmiany w repo”)
+3. Tworzy branch `release/test-master-DDMMYYYY` (lub `-2`, `-3` jeśli już istnieje) z `origin/test`
+4. Uruchamia `CLG-fe.py` — scala FeatureNotes w RelNote, bumps `package.json`
+5. Commituje tylko `RelNotes/`, `FeatureNotes/` i `package.json`, pushuje branch
+6. Wraca na gałąź sprzed releasu, przywraca stash i tworzy MR w GitLabie
 
 **Tytuł MRa:** `Release test -> master vX.Y.Z`
 
 Skrypt tworzy też MRy back-merge do `test` i `sit`, żeby niższe środowiska nie odstawały.
+
+### Lokalne zmiany w repo
+
+Przepływy `featurenotes` i `clg` robią checkout, więc helper sam pilnuje drzewa roboczego:
+
+- Przed utworzeniem brancha robi `git stash push --include-untracked`. Nieśledzone pliki też idą
+  do stasha, bo `CLG-fe.py` czyta FeatureNotes z dysku i lokalna notatka trafiłaby do RelNote.
+- Branch release powstaje prosto z `origin/{źródło}` po `git fetch`. Lokalna gałąź `sit` czy `test`
+  nie jest ani przełączana, ani pullowana, więc niewypchnięte commity z niej nie wejdą do wydania.
+- Commit release'owy bierze tylko zmiany w `RelNotes/`, `FeatureNotes/` i `package.json`. Zmiana
+  w innym pliku przerywa release przed commitem i pushem.
+- Po pushu, a także po błędzie albo przerwaniu, helper wraca na gałąź sprzed releasu (albo na SHA
+  przy odłączonym HEAD) i zdejmuje swój stash, szukając go po opisie `release-helper {flow} {czas}`.
+  Starsze stashe zostają nietknięte.
+- Gdy release przerwie się z niezacommitowanymi zmianami (np. po `CLG-fe.py`), helper nic nie
+  przełącza i nie zdejmuje stasha, tylko wypisuje, gdzie jest repo i gdzie czekają zmiany.
+
+Przepływ `tag` i projekty ze statycznym changelogiem nie ruszają drzewa roboczego, więc idą bez stasha.
 
 ### master → tag
 
@@ -205,3 +226,6 @@ a nie z katalogu roboczego. Niezacommitowane i niewypchnięte zmiany nie trafią
 ```bash
 python -m pytest tests/ -v
 ```
+
+Testy nie mogą uruchomić gita w prawdziwych repo z `config.json`: fixture `_no_real_project_repos`
+zamienia taki przypadek w błąd testu. Stash, powrót i commit testujemy na repo w `tmp_path`.
